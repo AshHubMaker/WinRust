@@ -29,7 +29,19 @@ unsafe fn read(ctx: HIMC, kind: IME_COMPOSITION_STRING) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..n as usize / 2]))
 }
 
-unsafe fn position(hw: HWND) {
+// IMN_OPENCANDIDATE supplies a bit mask, not a list index. IMM accepts
+// candidate forms for lists 0 through 3.
+fn candidate_indices(mask: u32) -> impl Iterator<Item = u32> {
+    (0..4).filter(move |&index| mask & (1 << index) != 0)
+}
+
+unsafe fn position_candidates(ctx: HIMC, pt: POINT, area: RECT, mask: u32) {
+    for index in candidate_indices(mask) {
+        ImmSetCandidateWindow(ctx, &CANDIDATEFORM { dwIndex: index, dwStyle: CFS_EXCLUDE, ptCurrentPos: pt, rcArea: area });
+    }
+}
+
+unsafe fn position(hw: HWND, mask: u32) {
     let Some((x, y, bottom)) = ANCHOR.get() else { return };
     if hw.is_null() || GetFocus() != hw { return }
     SetCaretPos(x, y);
@@ -38,7 +50,7 @@ unsafe fn position(hw: HWND) {
     let pt = POINT { x, y };
     let area = RECT { left: x, top: y, right: x + 1, bottom };
     ImmSetCompositionWindow(ctx, &COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: pt, rcArea: area });
-    ImmSetCandidateWindow(ctx, &CANDIDATEFORM { dwIndex: 0, dwStyle: CFS_EXCLUDE, ptCurrentPos: pt, rcArea: area });
+    position_candidates(ctx, pt, area, mask);
     ImmReleaseContext(hw, ctx);
 }
 
@@ -211,7 +223,7 @@ pub(super) unsafe fn message(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Opti
         WM_SETFOCUS => {
             // A hidden system caret gives TSF clients the same position we paint.
             CreateCaret(hw, null_mut(), 1, sc(if FLY.get() == Some(Kind::Cal) { 16 } else if crate::start_mac() { 24 } else { 20 }));
-            position(hw);
+            position(hw, 1);
             return None;
         }
         WM_KILLFOCUS => {
@@ -220,9 +232,15 @@ pub(super) unsafe fn message(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Opti
             return None;
         }
         WM_IME_SETCONTEXT => return Some(DefWindowProcW(hw, msg, wp, lp & !(ISC_SHOWUICOMPOSITIONWINDOW as isize))),
+        WM_IME_NOTIFY if wp == IMN_OPENCANDIDATE as usize => {
+            // Reapply the anchor when the list opens even if the caret hasn't
+            // moved. Leave the actual candidate UI to DefWindowProc.
+            position(hw, lp as u32);
+            return None;
+        }
         WM_IME_STARTCOMPOSITION => {
             PREEDIT.set(String::new());
-            position(hw);
+            position(hw, 1);
         }
         WM_IME_COMPOSITION => {
             let ctx = ImmGetContext(hw);
@@ -300,7 +318,7 @@ pub(super) unsafe fn paint(dc: HDC, query: &str, field: RECT) -> bool {
     let visible = if FLY.get() == Some(Kind::Start) { search_caret::paint(field) } else { CARET_ON.get() };
     if visible { fill(dc, RECT { left: cx, top, right: cx + sc(if crate::start_mac() { 2 } else { 1 }).max(1), bottom }, pal().accent, 0); }
     let anchor = (cx, top, bottom);
-    if ANCHOR.replace(Some(anchor)) != Some(anchor) { position(FH.get()); }
+    if ANCHOR.replace(Some(anchor)) != Some(anchor) { position(FH.get(), 1); }
     QUERY_STOPS.with_borrow_mut(|stops| {
         stops.clear();
         for (i, _) in query.char_indices() {
@@ -322,6 +340,14 @@ pub(super) unsafe fn paint(dc: HDC, query: &str, field: RECT) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_lists_follow_the_open_notification() {
+        assert_eq!(candidate_indices(1).collect::<Vec<_>>(), [0]);
+        assert_eq!(candidate_indices(0b1010).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(candidate_indices(0x10).count(), 0);
+        assert_eq!(candidate_indices(0).count(), 0);
+    }
 
 
     #[test]
