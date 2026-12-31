@@ -111,6 +111,14 @@ pub(super) unsafe fn alt_tab(back: bool, by_row: bool) {
 
 pub(super) unsafe fn invalidate_sw_cards(sw: HWND, indices: &[Option<usize>]) { SW_CARDS.with_borrow(|(r, _)| thumbs::invalidate_cards(sw, r, indices)); }
 
+// cursor() is in screen coordinates. The cards and WM_MOUSEMOVE are
+// relative to the switcher after SetWindowPos, even on another monitor.
+unsafe fn initial_card(sw: HWND, cards: &[RECT], screen: (i32, i32)) -> Option<usize> {
+    let mut pt = POINT { x: screen.0, y: screen.1 };
+    if ScreenToClient(sw, &mut pt) == 0 { return None; }
+    thumbs::card_at(cards, pt.x, pt.y)
+}
+
 /// Sizes the switcher for its windows (centered on its monitor) and puts the live previews on the cards.
 pub(super) unsafe fn sw_layout(sw: HWND) {
     SW_HOVER.set(None);
@@ -129,7 +137,7 @@ pub(super) unsafe fn sw_layout(sw: HWND) {
     SetWindowRgn(sw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(18), rr(18)), 1);
     SetWindowPos(sw, HWND_TOPMOST, mon.left + (scr - w) / 2, mon.top + (sch - h) / 2, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     SW_CARDS.set((rects, wins.iter().map(|_| None).collect()));
-    let under = SW_CARDS.with_borrow(|(r, _)| thumbs::card_at(r, pt.0, pt.1));
+    let under = SW_CARDS.with_borrow(|(r, _)| initial_card(sw, r, pt));
     switcher_hover::reset(sw, under);
     load::start(sw);
 }
@@ -321,6 +329,33 @@ pub(super) unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wp: WPARAM, l
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn first_move_inside_an_offset_switcher_card_keeps_keyboard_focus() {
+        use super::*;
+        use switcher_hover::{AltHover, HOVER_DWELL_MS, Move};
+
+        unsafe {
+            let sw = CreateWindowExW(0, windows_sys::w!("STATIC"), null(), WS_POPUP,
+                320, 180, 240, 100, null_mut(), null_mut(), null_mut(), null());
+            assert!(!sw.is_null());
+            let cards = [RECT { left: 10, top: 10, right: 100, bottom: 90 }];
+            let mut pt = POINT { x: 30, y: 40 };
+            let mapped = ClientToScreen(sw, &mut pt);
+            let under = initial_card(sw, &cards, (pt.x, pt.y));
+            DestroyWindow(sw);
+            assert_ne!(mapped, 0);
+
+            let mut hover = AltHover::default();
+            hover.reset(under);
+            let hit = thumbs::card_at(&cards, 80, 40);
+            assert_eq!(hover.moved(hit, 0), Move::Same);
+            assert_eq!(hover.due(HOVER_DWELL_MS), None);
+            hover.left();
+            assert_eq!(hover.moved(hit, 500), Move::Armed);
+            assert_eq!(hover.due(500 + HOVER_DWELL_MS), Some(0));
+        }
+    }
 
     #[test]
     fn a_deactivation_while_taking_the_foreground_keeps_the_grid() {
