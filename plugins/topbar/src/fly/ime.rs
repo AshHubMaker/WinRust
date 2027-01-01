@@ -10,12 +10,14 @@ thread_local! {
     static QUERY_ANCHOR: Cell<Option<usize>> = const { Cell::new(None) }; // fixed end of a Shift selection
     static QUERY_STOPS: RefCell<Vec<(usize, i32)>> = const { RefCell::new(Vec::new()) }; // painted UTF-8 boundaries and x positions
     static QUERY_MOUSE_DRAG: Cell<bool> = const { Cell::new(false) };
+    static OPEN_LISTS: Cell<u32> = const { Cell::new(0) };
     static ANCHOR: Cell<Option<(i32, i32, i32)>> = const { Cell::new(None) };
 }
 
 pub(super) fn reset() {
     PREEDIT.set(String::new());
     ANCHOR.set(None);
+    OPEN_LISTS.set(0);
     reset_query_caret();
 }
 
@@ -41,7 +43,12 @@ unsafe fn position_candidates(ctx: HIMC, pt: POINT, area: RECT, mask: u32) {
     }
 }
 
-unsafe fn position(hw: HWND, mask: u32) {
+fn candidate_mask() -> u32 {
+    // Before the first notification, give the default list an anchor.
+    match OPEN_LISTS.get() { 0 => 1, mask => mask }
+}
+
+unsafe fn position(hw: HWND) {
     let Some((x, y, bottom)) = ANCHOR.get() else { return };
     if hw.is_null() || GetFocus() != hw { return }
     SetCaretPos(x, y);
@@ -50,7 +57,7 @@ unsafe fn position(hw: HWND, mask: u32) {
     let pt = POINT { x, y };
     let area = RECT { left: x, top: y, right: x + 1, bottom };
     ImmSetCompositionWindow(ctx, &COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: pt, rcArea: area });
-    position_candidates(ctx, pt, area, mask);
+    position_candidates(ctx, pt, area, candidate_mask());
     ImmReleaseContext(hw, ctx);
 }
 
@@ -223,7 +230,7 @@ pub(super) unsafe fn message(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Opti
         WM_SETFOCUS => {
             // A hidden system caret gives TSF clients the same position we paint.
             CreateCaret(hw, null_mut(), 1, sc(if FLY.get() == Some(Kind::Cal) { 16 } else if crate::start_mac() { 24 } else { 20 }));
-            position(hw, 1);
+            position(hw);
             return None;
         }
         WM_KILLFOCUS => {
@@ -235,12 +242,17 @@ pub(super) unsafe fn message(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Opti
         WM_IME_NOTIFY if wp == IMN_OPENCANDIDATE as usize => {
             // Reapply the anchor when the list opens even if the caret hasn't
             // moved. Leave the actual candidate UI to DefWindowProc.
-            position(hw, lp as u32);
+            OPEN_LISTS.set(OPEN_LISTS.get() | (lp as u32 & 0xf));
+            position(hw);
+            return None;
+        }
+        WM_IME_NOTIFY if wp == IMN_CLOSECANDIDATE as usize => {
+            OPEN_LISTS.set(OPEN_LISTS.get() & !(lp as u32));
             return None;
         }
         WM_IME_STARTCOMPOSITION => {
             PREEDIT.set(String::new());
-            position(hw, 1);
+            position(hw);
         }
         WM_IME_COMPOSITION => {
             let ctx = ImmGetContext(hw);
@@ -259,7 +271,10 @@ pub(super) unsafe fn message(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Opti
             }
             // Consumed the result here. DefWindowProc would send it again as WM_CHAR.
         }
-        WM_IME_ENDCOMPOSITION => PREEDIT.set(String::new()),
+        WM_IME_ENDCOMPOSITION => {
+            OPEN_LISTS.set(0);
+            PREEDIT.set(String::new());
+        }
         _ => return None,
     }
     InvalidateRect(hw, null(), 0);
@@ -318,7 +333,7 @@ pub(super) unsafe fn paint(dc: HDC, query: &str, field: RECT) -> bool {
     let visible = if FLY.get() == Some(Kind::Start) { search_caret::paint(field) } else { CARET_ON.get() };
     if visible { fill(dc, RECT { left: cx, top, right: cx + sc(if crate::start_mac() { 2 } else { 1 }).max(1), bottom }, pal().accent, 0); }
     let anchor = (cx, top, bottom);
-    if ANCHOR.replace(Some(anchor)) != Some(anchor) { position(FH.get(), 1); }
+    if ANCHOR.replace(Some(anchor)) != Some(anchor) { position(FH.get()); }
     QUERY_STOPS.with_borrow_mut(|stops| {
         stops.clear();
         for (i, _) in query.char_indices() {
@@ -340,6 +355,25 @@ pub(super) unsafe fn paint(dc: HDC, query: &str, field: RECT) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_lists_follow_the_caret_until_closed() {
+        reset();
+        assert_eq!(candidate_mask(), 1);
+        unsafe {
+            let notify = |code: u32, mask| message(null_mut(), WM_IME_NOTIFY, code as usize, mask);
+            assert_eq!(notify(IMN_OPENCANDIDATE, 2), None);
+            assert_eq!(notify(IMN_OPENCANDIDATE, 8), None);
+            assert_eq!(candidate_mask(), 10);
+            assert_eq!(notify(IMN_CLOSECANDIDATE, 2), None);
+            assert_eq!(candidate_mask(), 8);
+            assert_eq!(notify(IMN_CLOSECANDIDATE, 8), None);
+            assert_eq!(candidate_mask(), 1);
+            assert_eq!(notify(IMN_OPENCANDIDATE, 4), None);
+        }
+        reset();
+        assert_eq!(candidate_mask(), 1);
+    }
 
     #[test]
     fn candidate_lists_follow_the_open_notification() {
